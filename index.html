@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Splitwise</title>
+<style>
+  * { box-sizing: border-box; font-family: -apple-system, sans-serif; }
+  body { margin: 0; background: #f4f6f8; color: #222; }
+  header { background: #1cc29f; color: white; padding: 16px 24px; font-size: 22px; font-weight: 600; }
+  .container { display: grid; grid-template-columns: 280px 1fr; gap: 16px; padding: 16px; }
+  .panel { background: white; border-radius: 8px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  h2 { margin-top: 0; font-size: 16px; border-bottom: 1px solid #eee; padding-bottom: 8px; }
+  input, select, button { padding: 8px; margin: 4px 0; width: 100%; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; }
+  button { background: #1cc29f; color: white; border: none; cursor: pointer; font-weight: 600; }
+  button:hover { background: #17a085; }
+  button.danger { background: #e74c3c; }
+  .item { padding: 8px; border: 1px solid #eee; border-radius: 4px; margin: 4px 0; cursor: pointer; font-size: 13px; }
+  .item.active { background: #e8f8f4; border-color: #1cc29f; }
+  .row { display: flex; gap: 8px; }
+  .row > * { flex: 1; }
+  .expense-row { display: flex; justify-content: space-between; padding: 8px; border-bottom: 1px solid #f0f0f0; }
+  .balance-row { padding: 6px 8px; border-bottom: 1px solid #f5f5f5; font-size: 14px; }
+  .owes { color: #e74c3c; }
+  .owed { color: #1cc29f; }
+  .split-user { display: flex; align-items: center; gap: 8px; margin: 4px 0; }
+  .split-user label { flex: 1; font-size: 13px; }
+  .split-user input[type="number"] { flex: 0 0 100px; }
+  small { color: #888; }
+</style>
+</head>
+<body>
+
+<header>💸 Splitwise</header>
+
+<div class="container">
+
+  <!-- LEFT: Users + Groups -->
+  <div>
+    <div class="panel">
+      <h2>Users</h2>
+      <input id="userName" placeholder="Name">
+      <input id="userEmail" placeholder="Email">
+      <button onclick="addUser()">Add User</button>
+      <div id="userList"></div>
+    </div>
+
+    <div class="panel" style="margin-top: 16px;">
+      <h2>Groups</h2>
+      <input id="groupName" placeholder="Group name">
+      <input id="groupCurrency" placeholder="Currency (INR)" value="INR">
+      <small>Select members below, then create:</small>
+      <div id="groupMemberPicker"></div>
+      <button onclick="createGroup()">Create Group</button>
+      <div id="groupList" style="margin-top: 8px;"></div>
+    </div>
+  </div>
+
+  <!-- RIGHT: Group detail -->
+  <div class="panel">
+    <div id="groupDetail">
+      <h2>Select a group</h2>
+      <p style="color:#888">Create users and a group on the left to get started.</p>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const API = "http://localhost:5000";
+
+let state = {
+  users: [],          // [{user_id, name, email}]
+  groups: [],         // [{group_id, name, currency, member_ids, expense_ids}]
+  activeGroupId: null,
+  editingExpenseId: null,  // null = add mode, else = edit mode
+};
+
+// ─── Helpers ─────────────────────────────────────────
+async function api(method, path, body) {
+  const res = await fetch(API + path, {
+    method,
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined
+  });
+  if (res.status === 204) return null;
+  if (!res.ok) { alert("Error: " + await res.text()); throw new Error(); }
+  return res.json();
+}
+
+const userName = id => (state.users.find(u => u.user_id === id) || {}).name || id;
+
+// ─── Users ───────────────────────────────────────────
+async function addUser() {
+  const name = document.getElementById("userName").value.trim();
+  const email = document.getElementById("userEmail").value.trim();
+  if (!name || !email) return alert("Name + email required");
+  const user = await api("POST", "/users", { name, email });
+  state.users.push(user);
+  document.getElementById("userName").value = "";
+  document.getElementById("userEmail").value = "";
+  renderUsers();
+  renderGroupMemberPicker();
+}
+
+function renderUsers() {
+  document.getElementById("userList").innerHTML =
+    state.users.map(u => `<div class="item">${u.name} <small>(${u.email})</small></div>`).join("");
+}
+
+// ─── Groups ──────────────────────────────────────────
+function renderGroupMemberPicker() {
+  document.getElementById("groupMemberPicker").innerHTML =
+    state.users.map(u => `
+      <div><label><input type="checkbox" class="gm" value="${u.user_id}"> ${u.name}</label></div>
+    `).join("");
+}
+
+async function createGroup() {
+  const name = document.getElementById("groupName").value.trim();
+  const currency = document.getElementById("groupCurrency").value.trim();
+  const member_ids = [...document.querySelectorAll(".gm:checked")].map(c => c.value);
+  if (!name || member_ids.length === 0) return alert("Name + at least 1 member");
+  const group = await api("POST", "/groups", { name, currency, member_ids });
+  state.groups.push(group);
+  document.getElementById("groupName").value = "";
+  renderGroups();
+}
+
+function renderGroups() {
+  document.getElementById("groupList").innerHTML =
+    state.groups.map(g => `
+      <div class="item ${g.group_id === state.activeGroupId ? 'active' : ''}"
+           onclick="selectGroup('${g.group_id}')">${g.name}</div>
+    `).join("");
+}
+
+async function selectGroup(gid) {
+  state.activeGroupId = gid;
+  renderGroups();
+  await renderGroupDetail();
+}
+
+// ─── Group Detail (expenses + balances + add expense form) ──
+async function renderGroupDetail() {
+  const g = state.groups.find(x => x.group_id === state.activeGroupId);
+  if (!g) return;
+
+  const [expenses, balances] = await Promise.all([
+    api("GET", `/groups/${g.group_id}/expenses`),
+    api("GET", `/groups/${g.group_id}/balances`)
+  ]);
+  state._currentExpenses = expenses;
+
+  const isEditing = state.editingExpenseId !== null;
+  const editingExpense = isEditing ? expenses.find(e => e.expense_id === state.editingExpenseId) : null;
+
+  document.getElementById("groupDetail").innerHTML = `
+    <h2>${g.name} <small>(${g.currency})</small></h2>
+
+    <h3>${isEditing ? 'Edit Expense' : 'Add Expense'}</h3>
+    <div class="row">
+      <input id="exDesc" placeholder="Description" value="${editingExpense ? (editingExpense.description || '') : ''}">
+      <input id="exAmount" type="number" placeholder="Amount" value="${editingExpense ? editingExpense.total_amount : ''}">
+    </div>
+    <div class="row">
+      <select id="exPayer">
+        ${g.member_ids.map(uid => `<option value="${uid}" ${editingExpense && editingExpense.paid_by === uid ? 'selected' : ''}>${userName(uid)}</option>`).join("")}
+      </select>
+      <select id="exSplitType" onchange="renderSplitInputs()">
+        ${['equal','exact','percentage','share'].map(t => `<option value="${t}" ${editingExpense && editingExpense.split_type === t ? 'selected' : ''}>${t[0].toUpperCase()+t.slice(1)}</option>`).join("")}
+      </select>
+    </div>
+    <div id="splitInputs"></div>
+    <div class="row">
+      <button onclick="submitExpense()">${isEditing ? 'Save Changes' : 'Add Expense'}</button>
+      ${isEditing ? `<button class="danger" onclick="cancelEdit()">Cancel</button>` : ''}
+    </div>
+
+    <h3 style="margin-top:24px;">Expenses</h3>
+    <div>
+      ${expenses.length === 0 ? '<small>No expenses yet.</small>' :
+        expenses.map(e => `
+          <div class="expense-row">
+            <div>
+              <strong>${e.description || '(no desc)'}</strong><br>
+              <small>${userName(e.paid_by)} paid ${g.currency} ${e.total_amount} (${e.split_type})</small>
+            </div>
+            <div style="display:flex; gap:4px;">
+              <button style="width:60px" onclick="startEdit('${e.expense_id}')">Edit</button>
+              <button class="danger" style="width:70px" onclick="deleteExpense('${e.expense_id}')">Delete</button>
+            </div>
+          </div>
+        `).join("")}
+    </div>
+
+    <h3 style="margin-top:24px;">Balances</h3>
+    <div>
+      ${renderBalances(balances, g)}
+    </div>
+
+    <h3 style="margin-top:24px;">Settle Up</h3>
+    <div class="row">
+      <select id="setPayer">
+        ${g.member_ids.map(uid => `<option value="${uid}">${userName(uid)}</option>`).join("")}
+      </select>
+      <select id="setPayee">
+        ${g.member_ids.map(uid => `<option value="${uid}">${userName(uid)}</option>`).join("")}
+      </select>
+      <input id="setAmount" type="number" placeholder="Amount">
+    </div>
+    <button onclick="settle()">Settle</button>
+  `;
+
+  renderSplitInputs();
+}
+
+function renderSplitInputs() {
+  const g = state.groups.find(x => x.group_id === state.activeGroupId);
+  const type = document.getElementById("exSplitType").value;
+  const container = document.getElementById("splitInputs");
+
+  // Build map of existing splits if editing
+  const editingExpense = state.editingExpenseId
+    ? state._currentExpenses.find(e => e.expense_id === state.editingExpenseId)
+    : null;
+  const existingSplits = {};
+  if (editingExpense) {
+    editingExpense.splits.forEach(s => { existingSplits[s.user_id] = s.value; });
+  }
+  const isParticipant = uid => editingExpense ? (uid in existingSplits) : true;
+  const valueFor = uid => existingSplits[uid] ?? '';
+
+  if (type === "equal") {
+    container.innerHTML = `<small>Select participants:</small>` +
+      g.member_ids.map(uid => `
+        <div class="split-user">
+          <label><input type="checkbox" class="splitUser" data-uid="${uid}" ${isParticipant(uid) ? 'checked' : ''}> ${userName(uid)}</label>
+        </div>
+      `).join("");
+  } else {
+    const placeholder = type === "exact" ? "amount" : type === "percentage" ? "%" : "shares";
+    container.innerHTML = `<small>Enter ${placeholder} per user:</small>` +
+      g.member_ids.map(uid => `
+        <div class="split-user">
+          <label><input type="checkbox" class="splitUser" data-uid="${uid}" ${isParticipant(uid) ? 'checked' : ''}> ${userName(uid)}</label>
+          <input type="number" class="splitValue" data-uid="${uid}" placeholder="${placeholder}" value="${valueFor(uid)}">
+        </div>
+      `).join("");
+  }
+}
+
+async function submitExpense() {
+  const g = state.groups.find(x => x.group_id === state.activeGroupId);
+  const desc = document.getElementById("exDesc").value;
+  const total_amount = parseFloat(document.getElementById("exAmount").value);
+  const paid_by = document.getElementById("exPayer").value;
+  const split_type = document.getElementById("exSplitType").value;
+
+  const checked = [...document.querySelectorAll(".splitUser:checked")];
+  if (checked.length === 0) return alert("Select at least one participant");
+
+  const splits = checked.map(cb => {
+    const uid = cb.dataset.uid;
+    const valInput = document.querySelector(`.splitValue[data-uid="${uid}"]`);
+    return { user_id: uid, value: valInput ? parseFloat(valInput.value) || 0 : 0 };
+  });
+
+  const payload = { paid_by, total_amount, split_type, splits, description: desc };
+
+  if (state.editingExpenseId) {
+    await api("PUT", `/expenses/${state.editingExpenseId}`, payload);
+    state.editingExpenseId = null;
+  } else {
+    await api("POST", `/groups/${g.group_id}/expenses`, payload);
+  }
+  await renderGroupDetail();
+}
+
+function startEdit(expenseId) {
+  state.editingExpenseId = expenseId;
+  renderGroupDetail();
+}
+
+function cancelEdit() {
+  state.editingExpenseId = null;
+  renderGroupDetail();
+}
+
+async function deleteExpense(eid) {
+  if (!confirm("Delete this expense?")) return;
+  await api("DELETE", `/expenses/${eid}`);
+  await renderGroupDetail();
+}
+
+async function settle() {
+  const g = state.groups.find(x => x.group_id === state.activeGroupId);
+  const payer_id = document.getElementById("setPayer").value;
+  const payee_id = document.getElementById("setPayee").value;
+  const amount = parseFloat(document.getElementById("setAmount").value);
+  if (payer_id === payee_id) return alert("Payer and payee must differ");
+  await api("POST", `/groups/${g.group_id}/settlements`, { payer_id, payee_id, amount });
+  await renderGroupDetail();
+}
+
+function renderBalances(balances, g) {
+  const rows = [];
+  const seen = new Set();
+  for (const uid of g.member_ids) {
+    const userBal = balances[uid] || {};
+    for (const [other, amt] of Object.entries(userBal)) {
+      const key = [uid, other].sort().join("-");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (Math.abs(amt) < 0.01) continue;
+      if (amt > 0) {
+        rows.push(`<div class="balance-row"><span class="owes">${userName(uid)}</span> owes <span class="owed">${userName(other)}</span> ${g.currency} ${amt.toFixed(2)}</div>`);
+      } else {
+        rows.push(`<div class="balance-row"><span class="owes">${userName(other)}</span> owes <span class="owed">${userName(uid)}</span> ${g.currency} ${(-amt).toFixed(2)}</div>`);
+      }
+    }
+  }
+  return rows.length ? rows.join("") : '<small>All settled up! 🎉</small>';
+}
+</script>
+
+</body>
+</html>
